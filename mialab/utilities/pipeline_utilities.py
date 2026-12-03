@@ -3,6 +3,7 @@ import enum
 import hashlib
 import json
 import os
+import timeit
 import typing as t
 
 import numpy as np
@@ -47,6 +48,14 @@ class FeatureImageTypes(enum.Enum):
     T2w_GRADIENT_INTENSITY = 5
     T1w_RADIOMICS = 6
     T2w_RADIOMICS = 7
+    T1w_FILTERS = 8
+    T2w_FILTERS = 9
+
+
+#: Scales (Gaussian sigma in mm) for the Gaussian and Laplacian-of-Gaussian filter features
+FILTER_SIGMAS_MM = (1.0, 2.0, 4.0)
+#: PyRadiomics feature classes that are texture classes (computed on a downsampled grid, see glcm_spacing)
+TEXTURE_CLASSES = ('glcm', 'glrlm', 'glszm', 'gldm', 'ngtdm')
 
 
 #: Labels of the ground truth: 0 background, 1 white matter, 2 grey matter, 3 hippocampus, 4 amygdala, 5 thalamus
@@ -76,6 +85,8 @@ class FeatureExtractor:
         self.radiomics_feature = kwargs.get('radiomics_feature', False)
         self.radiomics_features = kwargs.get('radiomics_features', None)
         self.radiomics_settings = kwargs.get('radiomics_settings', None)
+        self.filter_feature = kwargs.get('filter_feature', False)
+        self.texture_spacing = kwargs.get('texture_spacing', 2.0)
         self.cache_dir = kwargs.get('feature_cache_dir', None)
         self.feature_names = []
 
@@ -100,6 +111,12 @@ class FeatureExtractor:
             self._add(FeatureImageTypes.T1w_GRADIENT_INTENSITY, sitk.GradientMagnitude(t1), ['T1w_Gradient'])
             self._add(FeatureImageTypes.T2w_GRADIENT_INTENSITY, sitk.GradientMagnitude(t2), ['T2w_Gradient'])
 
+        if self.filter_feature:
+            for key, modality, image in ((FeatureImageTypes.T1w_FILTERS, 'T1w', t1),
+                                         (FeatureImageTypes.T2w_FILTERS, 'T2w', t2)):
+                feature_image, names = filter_features(image)
+                self._add(key, feature_image, [modality + '_' + n for n in names])
+
         if self.radiomics_feature:
             for key, modality, image in ((FeatureImageTypes.T1w_RADIOMICS, 'T1w', t1),
                                          (FeatureImageTypes.T2w_RADIOMICS, 'T2w', t2)):
@@ -119,12 +136,42 @@ class FeatureExtractor:
         self.feature_names.extend(names)
 
     def _radiomics(self, image: sitk.Image, modality: str) -> t.Tuple[sitk.Image, t.List[str]]:
-        """Computes voxel-based PyRadiomics features inside the brain mask (with an optional on-disk cache)."""
-        params = fltr_feat.RadiomicsVoxelFeaturesParameters(self.img.images[structure.BrainImageTypes.BrainMask],
-                                                            self.radiomics_features, self.radiomics_settings)
+        """Computes voxel-based PyRadiomics features inside the brain mask (with an optional on-disk cache).
+
+        First-order features are computed on the original grid. Texture features (e.g. GLCM) are computed on a
+        coarser grid (``texture_spacing`` mm, default 2 mm = about 8x fewer voxels) and resampled back, because
+        they are very slow at full resolution.
+        """
+        brain_mask = self.img.images[structure.BrainImageTypes.BrainMask]
+        all_features = self.radiomics_features if self.radiomics_features is not None \
+            else fltr_feat.DEFAULT_RADIOMICS_FEATURES
+        settings = self.radiomics_settings if self.radiomics_settings is not None \
+            else fltr_feat.DEFAULT_RADIOMICS_SETTINGS
+        groups = [({k: v for k, v in all_features.items() if k not in TEXTURE_CLASSES}, None),
+                  ({k: v for k, v in all_features.items() if k in TEXTURE_CLASSES}, self.texture_spacing)]
+
+        images, names = [], []
+        for features, spacing in groups:
+            if not features:
+                continue
+            feature_image, feature_names = self._radiomics_group(image, brain_mask, modality, features, settings,
+                                                                 spacing)
+            images.append(feature_image)
+            names.extend(feature_names)
+
+        if len(images) == 1:
+            return images[0], names
+        return sitk.Compose([sitk.VectorIndexSelectionCast(im, i) for im in images
+                              for i in range(im.GetNumberOfComponentsPerPixel())]), names
+
+    def _radiomics_group(self, image, brain_mask, modality, features, settings, spacing):
+        """Computes one group of radiomics features (cached), optionally on a coarser grid."""
         cache_file = None
         if self.cache_dir is not None:
-            key = json.dumps({'features': params.features, 'settings': params.settings}, sort_keys=True)
+            key_dict = {'features': features, 'settings': settings}
+            if spacing is not None:  # keeps cache files of earlier (full-resolution) runs valid
+                key_dict['spacing'] = spacing
+            key = json.dumps(key_dict, sort_keys=True)
             digest = hashlib.md5(key.encode()).hexdigest()[:10]
             os.makedirs(self.cache_dir, exist_ok=True)
             cache_file = os.path.join(self.cache_dir, '{}_{}_radiomics_{}'.format(self.img.id_, modality, digest))
@@ -133,9 +180,24 @@ class FeatureExtractor:
                     names = json.load(f)
                 return sitk.ReadImage(cache_file + '.mha'), names
 
+        start = timeit.default_timer()
+        work_image, work_mask = image, brain_mask
+        if spacing is not None and spacing > min(image.GetSpacing()):
+            work_image = resample_to_spacing(image, spacing, sitk.sitkLinear)
+            work_mask = resample_to_spacing(brain_mask, spacing, sitk.sitkNearestNeighbor)
+
         radiomics_filter = fltr_feat.RadiomicsVoxelFeatures()
-        feature_image = radiomics_filter.execute(image, params)
-        names = radiomics_filter.feature_names
+        params = fltr_feat.RadiomicsVoxelFeaturesParameters(work_mask, features, settings)
+        feature_image = radiomics_filter.execute(work_image, params)
+        names = list(radiomics_filter.feature_names)
+
+        if work_image is not image:  # back to the original grid
+            feature_image = sitk.Resample(feature_image, image, sitk.Transform(), sitk.sitkLinear, 0.0,
+                                          feature_image.GetPixelID())
+            feature_image = sitk.Mask(feature_image, sitk.Cast(brain_mask > 0, sitk.sitkUInt8))
+            names = [n + '_{:g}mm'.format(spacing) for n in names]
+        print('    radiomics {} {} for {} done in {:.0f} s'.format(
+            modality, '+'.join(features), self.img.id_, timeit.default_timer() - start))
 
         if cache_file is not None:
             sitk.WriteImage(feature_image, cache_file + '.mha', True)
@@ -169,6 +231,44 @@ class FeatureExtractor:
 
         self.img.feature_voxels = selected
         self.img.feature_matrix = (data.astype(np.float32), labels.astype(np.int16))
+
+
+def filter_features(image: sitk.Image, sigmas_mm=FILTER_SIGMAS_MM) -> t.Tuple[sitk.Image, t.List[str]]:
+    """Gaussian smoothing and Laplacian of Gaussian at several scales (fast, computed on the full grid)."""
+    components, names = [], []
+    image = sitk.Cast(image, sitk.sitkFloat32)
+    for sigma in sigmas_mm:
+        components.append(sitk.SmoothingRecursiveGaussian(image, sigma))
+        names.append('Gaussian_{:g}mm'.format(sigma))
+    for sigma in sigmas_mm:
+        components.append(sitk.LaplacianRecursiveGaussian(image, sigma))
+        names.append('LoG_{:g}mm'.format(sigma))
+    return sitk.Compose([sitk.Cast(c, sitk.sitkFloat32) for c in components]), names
+
+
+def resample_to_spacing(image: sitk.Image, spacing_mm: float, interpolator) -> sitk.Image:
+    """Resamples an image to an isotropic spacing, covering the same physical extent."""
+    old_spacing = np.array(image.GetSpacing())
+    old_size = np.array(image.GetSize())
+    new_size = [int(round(s)) for s in old_size * old_spacing / spacing_mm]
+    return sitk.Resample(image, new_size, sitk.Transform(), interpolator, image.GetOrigin(),
+                         [spacing_mm] * 3, image.GetDirection(), 0.0, image.GetPixelID())
+
+
+def sample_training_rows(labels: np.ndarray, rng: np.random.Generator,
+                         label_percentages=TRAINING_SAMPLING_PERCENTAGES, ground_truth_labels=LABELS) -> np.ndarray:
+    """Picks training rows: for each label, int(count * percentage) random voxels (all rows are inside the brain).
+
+    Same rule as RandomizedTrainingMaskGenerator with the brain mask as background mask, but seeded.
+    """
+    labels = labels.ravel()
+    chosen = []
+    for label, percentage in zip(ground_truth_labels, label_percentages):
+        idx = np.flatnonzero(labels == label)
+        n = int(idx.size * percentage)
+        if n > 0:
+            chosen.append(rng.choice(idx, size=n, replace=False))
+    return np.sort(np.concatenate(chosen)) if chosen else np.array([], dtype=int)
 
 
 def image_to_rows(image: sitk.Image, selected: np.ndarray) -> np.ndarray:

@@ -135,9 +135,11 @@ class OneVsRestForests:
         feature_names (List[str]): Names of all feature columns.
         feature_sets (dict): Optional mapping structure name -> list of feature names to use. Classes without
             an entry (and the background) use all features.
+        seed (int): Random state of the forests.
     """
 
-    def __init__(self, feature_names: t.List[str], feature_sets: t.Dict[str, t.List[str]] = None):
+    def __init__(self, feature_names: t.List[str], feature_sets: t.Dict[str, t.List[str]] = None, seed: int = 42):
+        self.seed = seed
         self.feature_names = list(feature_names)
         self.feature_sets = feature_sets or {}
         self.classes_ = None
@@ -155,7 +157,7 @@ class OneVsRestForests:
         self.classes_ = np.unique(labels)
         for cls in self.classes_:
             cols = self._columns_for(cls)
-            forest = make_forest(class_weight='balanced')
+            forest = make_forest(class_weight='balanced', random_state=self.seed)
             forest.fit(data[:, cols], (labels == cls).astype(int))
             self.forests[cls] = forest
             self.columns[cls] = cols
