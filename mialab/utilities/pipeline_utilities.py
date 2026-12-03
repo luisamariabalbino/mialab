@@ -1,8 +1,9 @@
 """This module contains utility classes and functions."""
 import enum
+import hashlib
+import json
 import os
 import typing as t
-import warnings
 
 import numpy as np
 import pymia.data.conversion as conversion
@@ -44,10 +45,22 @@ class FeatureImageTypes(enum.Enum):
     T1w_GRADIENT_INTENSITY = 3
     T2w_INTENSITY = 4
     T2w_GRADIENT_INTENSITY = 5
+    T1w_RADIOMICS = 6
+    T2w_RADIOMICS = 7
+
+
+#: Labels of the ground truth: 0 background, 1 white matter, 2 grey matter, 3 hippocampus, 4 amygdala, 5 thalamus
+LABELS = [0, 1, 2, 3, 4, 5]
+#: Fraction of voxels per label sampled for training (sampling is restricted to the brain mask)
+TRAINING_SAMPLING_PERCENTAGES = [0.0003, 0.004, 0.003, 0.04, 0.04, 0.02]
 
 
 class FeatureExtractor:
-    """Represents a feature extractor."""
+    """Represents a feature extractor.
+
+    Besides the feature matrix, it records ``img.feature_names`` (one name per column) and, for testing,
+    ``img.feature_voxels`` (a boolean array in z, y, x order marking the voxels that were turned into rows).
+    """
 
     def __init__(self, img: structure.BrainImage, **kwargs):
         """Initializes a new instance of the FeatureExtractor class.
@@ -60,6 +73,11 @@ class FeatureExtractor:
         self.coordinates_feature = kwargs.get('coordinates_feature', False)
         self.intensity_feature = kwargs.get('intensity_feature', False)
         self.gradient_intensity_feature = kwargs.get('gradient_intensity_feature', False)
+        self.radiomics_feature = kwargs.get('radiomics_feature', False)
+        self.radiomics_features = kwargs.get('radiomics_features', None)
+        self.radiomics_settings = kwargs.get('radiomics_settings', None)
+        self.cache_dir = kwargs.get('feature_cache_dir', None)
+        self.feature_names = []
 
     def execute(self) -> structure.BrainImage:
         """Extracts features from an image.
@@ -67,95 +85,141 @@ class FeatureExtractor:
         Returns:
             structure.BrainImage: The image with extracted features.
         """
-        # todo: add T2w features
-        warnings.warn('No features from T2-weighted image extracted.')
+        t1 = self.img.images[structure.BrainImageTypes.T1w]
+        t2 = self.img.images[structure.BrainImageTypes.T2w]
 
         if self.coordinates_feature:
             atlas_coordinates = fltr_feat.AtlasCoordinates()
-            self.img.feature_images[FeatureImageTypes.ATLAS_COORD] = \
-                atlas_coordinates.execute(self.img.images[structure.BrainImageTypes.T1w])
+            self._add(FeatureImageTypes.ATLAS_COORD, atlas_coordinates.execute(t1), ['Atlas_X', 'Atlas_Y', 'Atlas_Z'])
 
         if self.intensity_feature:
-            self.img.feature_images[FeatureImageTypes.T1w_INTENSITY] = self.img.images[structure.BrainImageTypes.T1w]
+            self._add(FeatureImageTypes.T1w_INTENSITY, t1, ['T1w_Intensity'])
+            self._add(FeatureImageTypes.T2w_INTENSITY, t2, ['T2w_Intensity'])
 
         if self.gradient_intensity_feature:
-            # compute gradient magnitude images
-            self.img.feature_images[FeatureImageTypes.T1w_GRADIENT_INTENSITY] = \
-                sitk.GradientMagnitude(self.img.images[structure.BrainImageTypes.T1w])
+            self._add(FeatureImageTypes.T1w_GRADIENT_INTENSITY, sitk.GradientMagnitude(t1), ['T1w_Gradient'])
+            self._add(FeatureImageTypes.T2w_GRADIENT_INTENSITY, sitk.GradientMagnitude(t2), ['T2w_Gradient'])
 
+        if self.radiomics_feature:
+            for key, modality, image in ((FeatureImageTypes.T1w_RADIOMICS, 'T1w', t1),
+                                         (FeatureImageTypes.T2w_RADIOMICS, 'T2w', t2)):
+                feature_image, names = self._radiomics(image, modality)
+                self._add(key, feature_image, [modality + '_' + n for n in names])
+
+        self.img.feature_names = list(self.feature_names)
         self._generate_feature_matrix()
 
         return self.img
 
+    def _add(self, key: FeatureImageTypes, image: sitk.Image, names: t.List[str]):
+        """Adds a feature image and its column names."""
+        if image.GetNumberOfComponentsPerPixel() != len(names):
+            raise ValueError('Number of feature names does not match the number of image components')
+        self.img.feature_images[key] = image
+        self.feature_names.extend(names)
+
+    def _radiomics(self, image: sitk.Image, modality: str) -> t.Tuple[sitk.Image, t.List[str]]:
+        """Computes voxel-based PyRadiomics features inside the brain mask (with an optional on-disk cache)."""
+        params = fltr_feat.RadiomicsVoxelFeaturesParameters(self.img.images[structure.BrainImageTypes.BrainMask],
+                                                            self.radiomics_features, self.radiomics_settings)
+        cache_file = None
+        if self.cache_dir is not None:
+            key = json.dumps({'features': params.features, 'settings': params.settings}, sort_keys=True)
+            digest = hashlib.md5(key.encode()).hexdigest()[:10]
+            os.makedirs(self.cache_dir, exist_ok=True)
+            cache_file = os.path.join(self.cache_dir, '{}_{}_radiomics_{}'.format(self.img.id_, modality, digest))
+            if os.path.exists(cache_file + '.mha') and os.path.exists(cache_file + '.json'):
+                with open(cache_file + '.json') as f:
+                    names = json.load(f)
+                return sitk.ReadImage(cache_file + '.mha'), names
+
+        radiomics_filter = fltr_feat.RadiomicsVoxelFeatures()
+        feature_image = radiomics_filter.execute(image, params)
+        names = radiomics_filter.feature_names
+
+        if cache_file is not None:
+            sitk.WriteImage(feature_image, cache_file + '.mha', True)
+            with open(cache_file + '.json', 'w') as f:
+                json.dump(names, f)
+        return feature_image, names
+
     def _generate_feature_matrix(self):
-        """Generates a feature matrix."""
+        """Generates a feature matrix.
 
-        mask = None
+        Training: a random sample of voxels per label, restricted to the brain mask.
+        Testing: all voxels inside the brain mask (voxels outside are background by definition).
+        """
+        brain_mask = self.img.images[structure.BrainImageTypes.BrainMask]
+
         if self.training:
-            # generate a randomized mask where 1 represents voxels used for training
-            # the mask needs to be binary, where the value 1 is considered as a voxel which is to be loaded
-            # we have following labels:
-            # - 0 (background)
-            # - 1 (white matter)
-            # - 2 (grey matter)
-            # - 3 (Hippocampus)
-            # - 4 (Amygdala)
-            # - 5 (Thalamus)
-
-            # you can exclude background voxels from the training mask generation
-            # mask_background = self.img.images[structure.BrainImageTypes.BrainMask]
-            # and use background_mask=mask_background in get_mask()
-
-            mask = fltr_feat.RandomizedTrainingMaskGenerator.get_mask(
+            sample = fltr_feat.RandomizedTrainingMaskGenerator.get_mask(
                 self.img.images[structure.BrainImageTypes.GroundTruth],
-                [0, 1, 2, 3, 4, 5],
-                [0.0003, 0.004, 0.003, 0.04, 0.04, 0.02])
+                LABELS,
+                TRAINING_SAMPLING_PERCENTAGES,
+                background_mask=brain_mask)
+            selected = sitk.GetArrayFromImage(sample) > 0
+        else:
+            selected = sitk.GetArrayFromImage(brain_mask) > 0
 
-            # convert the mask to a logical array where value 1 is False and value 0 is True
-            mask = sitk.GetArrayFromImage(mask)
-            mask = np.logical_not(mask)
-
-        # generate features
         data = np.concatenate(
-            [self._image_as_numpy_array(image, mask) for id_, image in self.img.feature_images.items()],
-            axis=1)
+            [image_to_rows(image, selected) for image in self.img.feature_images.values()], axis=1)
 
-        # generate labels (note that we assume to have a ground truth even for testing)
-        labels = self._image_as_numpy_array(self.img.images[structure.BrainImageTypes.GroundTruth], mask)
+        # labels (note that we assume to have a ground truth even for testing)
+        labels = image_to_rows(self.img.images[structure.BrainImageTypes.GroundTruth], selected)
 
+        self.img.feature_voxels = selected
         self.img.feature_matrix = (data.astype(np.float32), labels.astype(np.int16))
 
-    @staticmethod
-    def _image_as_numpy_array(image: sitk.Image, mask: np.ndarray = None):
-        """Gets an image as numpy array where each row is a voxel and each column is a feature.
 
-        Args:
-            image (sitk.Image): The image.
-            mask (np.ndarray): A mask defining which voxels to return. True is background, False is a masked voxel.
+def image_to_rows(image: sitk.Image, selected: np.ndarray) -> np.ndarray:
+    """Gets the selected voxels of an image as rows (one column per image component).
 
-        Returns:
-            np.ndarray: An array where each row is a voxel and each column is a feature.
-        """
+    Args:
+        image (sitk.Image): The (scalar or vector) image.
+        selected (np.ndarray): Boolean array in z, y, x order; True marks voxels to return.
 
-        number_of_components = image.GetNumberOfComponentsPerPixel()  # the number of features for this image
-        no_voxels = np.prod(image.GetSize())
-        image = sitk.GetArrayFromImage(image)
+    Returns:
+        np.ndarray: Array of shape (number of selected voxels, number of components).
+    """
+    arr = sitk.GetArrayFromImage(image)
+    n_components = image.GetNumberOfComponentsPerPixel()
+    if n_components == 1:
+        return arr[selected].reshape(-1, 1)
+    return arr[selected].reshape(-1, n_components)
 
-        if mask is not None:
-            no_voxels = np.size(mask) - np.count_nonzero(mask)
 
-            if number_of_components == 1:
-                masked_image = np.ma.masked_array(image, mask=mask)
-            else:
-                # image is a vector image, make a vector mask
-                vector_mask = np.expand_dims(mask, axis=3)  # shape is now (z, x, y, 1)
-                vector_mask = np.repeat(vector_mask, number_of_components,
-                                        axis=3)  # shape is now (z, x, y, number_of_components)
-                masked_image = np.ma.masked_array(image, mask=vector_mask)
+def rows_to_image(values: np.ndarray, selected: np.ndarray, image_properties: conversion.ImageProperties,
+                  background=0) -> sitk.Image:
+    """Inverse of image_to_rows: scatters per-voxel values back into a full image.
 
-            image = masked_image[~masked_image.mask]
+    Args:
+        values (np.ndarray): Values of shape (n_selected,) or (n_selected, n_components).
+        selected (np.ndarray): Boolean array in z, y, x order that was used to select the voxels.
+        image_properties (conversion.ImageProperties): Properties of the target image.
+        background: Value for voxels that were not selected (a scalar or one value per component).
 
-        return image.reshape((no_voxels, number_of_components))
+    Returns:
+        sitk.Image: The full image.
+    """
+    if values.ndim == 1:
+        arr = np.full(selected.shape, background, dtype=values.dtype)
+    else:
+        arr = np.zeros(selected.shape + (values.shape[1],), dtype=values.dtype)
+        arr[...] = background
+    arr[selected] = values
+    image = sitk.GetImageFromArray(arr, isVector=values.ndim > 1)
+    image.SetOrigin(image_properties.origin)
+    image.SetSpacing(image_properties.spacing)
+    image.SetDirection(image_properties.direction)
+    return image
+
+
+def mask_with_brain(image: sitk.Image, brain_mask: sitk.Image) -> sitk.Image:
+    """Skull-strips a label image: every voxel outside the brain mask is set to background (0).
+
+    Used on both the prediction and the ground truth before computing the metrics.
+    """
+    return sitk.Mask(image, sitk.Cast(brain_mask > 0, sitk.sitkUInt8))
 
 
 def pre_process(id_: str, paths: dict, **kwargs) -> structure.BrainImage:
@@ -209,6 +273,9 @@ def pre_process(id_: str, paths: dict, **kwargs) -> structure.BrainImage:
                               len(pipeline_t1.filters) - 1)
     if kwargs.get('normalization_pre', False):
         pipeline_t1.add_filter(fltr_prep.ImageNormalization())
+        pipeline_t1.set_param(fltr_prep.ImageNormalizationParameters(
+            img.images[structure.BrainImageTypes.BrainMask], kwargs.get('use_torchio', True)),
+            len(pipeline_t1.filters) - 1)
 
     # execute pipeline on the T1w image
     img.images[structure.BrainImageTypes.T1w] = pipeline_t1.execute(img.images[structure.BrainImageTypes.T1w])
@@ -225,6 +292,9 @@ def pre_process(id_: str, paths: dict, **kwargs) -> structure.BrainImage:
                               len(pipeline_t2.filters) - 1)
     if kwargs.get('normalization_pre', False):
         pipeline_t2.add_filter(fltr_prep.ImageNormalization())
+        pipeline_t2.set_param(fltr_prep.ImageNormalizationParameters(
+            img.images[structure.BrainImageTypes.BrainMask], kwargs.get('use_torchio', True)),
+            len(pipeline_t2.filters) - 1)
 
     # execute pipeline on the T2w image
     img.images[structure.BrainImageTypes.T2w] = pipeline_t2.execute(img.images[structure.BrainImageTypes.T2w])
@@ -288,10 +358,8 @@ def init_evaluator() -> eval_.Evaluator:
         eval.Evaluator: An evaluator.
     """
 
-    # initialize metrics
-    metrics = [metric.DiceCoefficient()]
-    # todo: add hausdorff distance, 95th percentile (see metric.HausdorffDistance)
-    warnings.warn('Initialized evaluation with the Dice coefficient. Do you know other suitable metrics?')
+    # initialize metrics: Dice and the 95th percentile Hausdorff distance (mm)
+    metrics = [metric.DiceCoefficient(), metric.HausdorffDistance(percentile=95, metric='HDRFDST95')]
 
     # define the labels to evaluate
     labels = {1: 'WhiteMatter',

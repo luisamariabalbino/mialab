@@ -249,3 +249,124 @@ class RandomizedTrainingMaskGenerator:
         mask.SetSpacing(ground_truth.GetSpacing())
 
         return mask
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# PyRadiomics voxel-based features
+# ---------------------------------------------------------------------------------------------------------------------
+
+#: Default PyRadiomics features computed per voxel. First-order features are fast (~10-20 s per million voxels).
+#: GLCM/GLRLM texture features are roughly 100-200x slower per voxel; enable them with care (see README).
+DEFAULT_RADIOMICS_FEATURES = {
+    'firstorder': ['Mean', 'Variance', 'Entropy', 'Skewness', 'Kurtosis', 'Minimum', 'Maximum'],
+}
+
+#: Default PyRadiomics settings. binWidth is chosen for z-score normalized images (values roughly in [-4, 4]).
+DEFAULT_RADIOMICS_SETTINGS = {
+    'kernelRadius': 1,  # 3x3x3 neighbourhood
+    'maskedKernel': False,  # use the full neighbourhood, also outside the mask
+    'binWidth': 0.25,
+    'initValue': 0,
+    'voxelBatch': 50000,
+    'label': 1,
+}
+
+
+class _NoProgressReporter:
+    """Silent progress reporter (works around a progress-bar bug in recent PyRadiomics versions)."""
+
+    def __init__(self, *args, **kwargs):
+        self._iterable = args[0] if args else None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def __iter__(self):
+        return iter(self._iterable if self._iterable is not None else [])
+
+    def update(self, n=1):
+        pass
+
+
+class RadiomicsVoxelFeaturesParameters(fltr.FilterParams):
+    """Parameters for the PyRadiomics voxel-based feature extractor."""
+
+    def __init__(self, mask: sitk.Image, features: dict = None, settings: dict = None):
+        """Initializes a new instance of the RadiomicsVoxelFeaturesParameters class.
+
+        Args:
+            mask (sitk.Image): Voxels where features are computed (e.g., the brain mask). Values > 0 are used.
+            features (dict): Feature classes and names, e.g. {'firstorder': ['Mean', 'Entropy']}.
+            settings (dict): PyRadiomics settings (see DEFAULT_RADIOMICS_SETTINGS).
+        """
+        self.mask = mask
+        self.features = features if features is not None else DEFAULT_RADIOMICS_FEATURES
+        self.settings = settings if settings is not None else DEFAULT_RADIOMICS_SETTINGS
+
+
+class RadiomicsVoxelFeatures(fltr.Filter):
+    """Computes PyRadiomics features for every voxel inside a mask.
+
+    The output is a vector image on the same grid as the input image, with one component per feature.
+    Voxels outside the mask are 0. The feature names are available in ``feature_names`` after execution.
+    """
+
+    def __init__(self):
+        """Initializes a new instance of the RadiomicsVoxelFeatures class."""
+        super().__init__()
+        self.feature_names = []
+
+    def execute(self, image: sitk.Image, params: RadiomicsVoxelFeaturesParameters = None) -> sitk.Image:
+        """Executes the voxel-based radiomics feature extraction.
+
+        Args:
+            image (sitk.Image): The (pre-processed) image.
+            params (RadiomicsVoxelFeaturesParameters): The parameters.
+
+        Returns:
+            sitk.Image: A vector image with one component per radiomics feature.
+        """
+        import logging
+        import radiomics
+        import radiomics.base
+        from radiomics import featureextractor
+
+        radiomics.setVerbosity(logging.ERROR)
+        radiomics.base.getProgressReporter = _NoProgressReporter  # see _NoProgressReporter
+
+        mask = sitk.Cast(params.mask > 0, sitk.sitkUInt8)
+        mask.CopyInformation(image)
+
+        extractor = featureextractor.RadiomicsFeatureExtractor(**params.settings)
+        extractor.disableAllFeatures()
+        extractor.enableFeaturesByName(**params.features)
+
+        result = extractor.execute(sitk.Cast(image, sitk.sitkFloat32), mask, voxelBased=True)
+        maps = {name: value for name, value in result.items() if isinstance(value, sitk.Image)}
+
+        self.feature_names = []
+        components = []
+        for name, feature_map in maps.items():
+            # PyRadiomics returns maps cropped to the mask's bounding box: paste them back onto the full grid
+            full = sitk.Resample(sitk.Cast(feature_map, sitk.sitkFloat32), image, sitk.Transform(),
+                                 sitk.sitkNearestNeighbor, 0.0, sitk.sitkFloat32)
+            full = sitk.Mask(full, mask)
+            arr = sitk.GetArrayFromImage(full)
+            arr[~np.isfinite(arr)] = 0  # e.g. skewness of a constant neighbourhood
+            components.append(arr)
+            self.feature_names.append(name.replace('original_', ''))
+
+        img_out = sitk.GetImageFromArray(np.stack(components, axis=-1).astype(np.float32), isVector=True)
+        img_out.CopyInformation(image)
+        return img_out
+
+    def __str__(self):
+        """Gets a printable string representation.
+
+        Returns:
+            str: String representation.
+        """
+        return 'RadiomicsVoxelFeatures:\n'

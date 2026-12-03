@@ -1,39 +1,96 @@
 """The pre-processing module contains classes for image pre-processing.
 
 Image pre-processing aims to improve the image quality (image intensities) for subsequent pipeline steps.
-"""
-import warnings
 
+Implemented steps (applied in this order by ``pipeline_utilities.pre_process``):
+
+1. Registration: resample the native image into atlas space with the provided affine transform.
+2. Skull stripping: set every voxel outside the (registered) brain mask to 0.
+3. Normalization: z-score the intensities using the mean and standard deviation of the voxels
+   *inside the brain mask only* (TorchIO ``ZNormalization``), so the background zeros left by
+   skull stripping do not distort the statistics. The background is set back to 0 afterwards.
+"""
+import numpy as np
 import pymia.filtering.filter as pymia_fltr
 import SimpleITK as sitk
 
+try:
+    import torchio as tio
+except ImportError:  # TorchIO is optional, a NumPy fallback is used if it is missing
+    tio = None
+
+
+class ImageNormalizationParameters(pymia_fltr.FilterParams):
+    """Image normalization parameters."""
+
+    def __init__(self, img_mask: sitk.Image = None, use_torchio: bool = True):
+        """Initializes a new instance of the ImageNormalizationParameters class.
+
+        Args:
+            img_mask (sitk.Image): The brain mask. Mean and std are computed inside it only.
+                If None, the whole image is used.
+            use_torchio (bool): Use TorchIO's ZNormalization (True) or the NumPy implementation (False).
+        """
+        self.img_mask = img_mask
+        self.use_torchio = use_torchio
+
 
 class ImageNormalization(pymia_fltr.Filter):
-    """Represents a normalization filter."""
+    """Represents a z-score normalization filter computed inside the brain mask."""
 
     def __init__(self):
         """Initializes a new instance of the ImageNormalization class."""
         super().__init__()
 
-    def execute(self, image: sitk.Image, params: pymia_fltr.FilterParams = None) -> sitk.Image:
-        """Executes a normalization on an image.
+    def execute(self, image: sitk.Image, params: ImageNormalizationParameters = None) -> sitk.Image:
+        """Executes a z-score normalization on an image.
 
         Args:
             image (sitk.Image): The image.
-            params (FilterParams): The parameters (unused).
+            params (ImageNormalizationParameters): The parameters with the brain mask.
 
         Returns:
-            sitk.Image: The normalized image.
+            sitk.Image: The normalized image (float32). Voxels outside the mask are 0.
         """
+        mask = params.img_mask if params is not None else None
+        use_torchio = params.use_torchio if params is not None else True
+        image = sitk.Cast(image, sitk.sitkFloat32)
 
-        img_arr = sitk.GetArrayFromImage(image)
+        if use_torchio and tio is not None and mask is not None:
+            img_out = self._torchio_znorm(image, mask)
+        else:
+            img_out = self._numpy_znorm(image, mask)
 
-        # todo: normalize the image using numpy
-        warnings.warn('No normalization implemented. Returning unprocessed image.')
+        if mask is not None:
+            # keep the background at exactly 0 after normalization
+            img_out = sitk.Mask(img_out, sitk.Cast(mask > 0, sitk.sitkUInt8))
+        return img_out
 
+    @staticmethod
+    def _torchio_znorm(image: sitk.Image, mask: sitk.Image) -> sitk.Image:
+        """Z-score normalization with TorchIO, statistics computed inside the mask."""
+        mask_bin = sitk.Cast(mask > 0, sitk.sitkUInt8)
+        subject = tio.Subject(image=tio.ScalarImage.from_sitk(image),
+                              brain=tio.LabelMap.from_sitk(mask_bin))
+        transform = tio.ZNormalization(masking_method='brain')
+        normalized = transform(subject)['image'].as_sitk()
+        normalized = sitk.Cast(normalized, sitk.sitkFloat32)
+        normalized.CopyInformation(image)
+        return normalized
+
+    @staticmethod
+    def _numpy_znorm(image: sitk.Image, mask: sitk.Image = None) -> sitk.Image:
+        """Z-score normalization with NumPy (fallback when TorchIO is not available)."""
+        img_arr = sitk.GetArrayFromImage(image).astype(np.float32)
+        if mask is not None:
+            inside = sitk.GetArrayFromImage(mask) > 0
+        else:
+            inside = np.ones(img_arr.shape, dtype=bool)
+        mean = img_arr[inside].mean()
+        std = img_arr[inside].std()
+        img_arr = (img_arr - mean) / (std if std > 0 else 1.0)
         img_out = sitk.GetImageFromArray(img_arr)
         img_out.CopyInformation(image)
-
         return img_out
 
     def __str__(self):
@@ -42,8 +99,7 @@ class ImageNormalization(pymia_fltr.Filter):
         Returns:
             str: String representation.
         """
-        return 'ImageNormalization:\n' \
-            .format(self=self)
+        return 'ImageNormalization (z-score inside brain mask):\n'
 
 
 class SkullStrippingParameters(pymia_fltr.FilterParams):
@@ -73,14 +129,10 @@ class SkullStripping(pymia_fltr.Filter):
             params (SkullStrippingParameters): The parameters with the brain mask.
 
         Returns:
-            sitk.Image: The normalized image.
+            sitk.Image: The skull-stripped image (all voxels outside the brain mask are 0).
         """
-        mask = params.img_mask  # the brain mask
-
-        # todo: remove the skull from the image by using the brain mask
-        warnings.warn('No skull-stripping implemented. Returning unprocessed image.')
-
-        return image
+        mask = sitk.Cast(params.img_mask > 0, sitk.sitkUInt8)
+        return sitk.Mask(image, mask)
 
     def __str__(self):
         """Gets a printable string representation.
@@ -88,8 +140,7 @@ class SkullStripping(pymia_fltr.Filter):
         Returns:
             str: String representation.
         """
-        return 'SkullStripping:\n' \
-            .format(self=self)
+        return 'SkullStripping:\n'
 
 
 class ImageRegistrationParameters(pymia_fltr.FilterParams):
@@ -101,7 +152,8 @@ class ImageRegistrationParameters(pymia_fltr.FilterParams):
         Args:
             atlas (sitk.Image): The atlas image.
             transformation (sitk.Transform): The transformation for registration.
-            is_ground_truth (bool): Indicates weather the registration is performed on the ground truth or not.
+            is_ground_truth (bool): Indicates whether the image is a label image (ground truth or brain mask),
+                which needs nearest-neighbour interpolation.
         """
         self.atlas = atlas
         self.transformation = transformation
@@ -109,36 +161,25 @@ class ImageRegistrationParameters(pymia_fltr.FilterParams):
 
 
 class ImageRegistration(pymia_fltr.Filter):
-    """Represents a registration filter."""
+    """Represents a registration filter that applies the provided transformation."""
 
     def __init__(self):
         """Initializes a new instance of the ImageRegistration class."""
         super().__init__()
 
     def execute(self, image: sitk.Image, params: ImageRegistrationParameters = None) -> sitk.Image:
-        """Registers an image.
+        """Registers an image to the atlas with the provided transformation.
 
         Args:
             image (sitk.Image): The image.
             params (ImageRegistrationParameters): The registration parameters.
 
         Returns:
-            sitk.Image: The registered image.
+            sitk.Image: The registered image, on the atlas grid.
         """
-
-        # todo: replace this filter by a registration. Registration can be costly, therefore, we provide you the
-        # transformation, which you only need to apply to the image!
-        warnings.warn('No registration implemented. Returning unregistered image')
-
-        atlas = params.atlas
-        transform = params.transformation
-        is_ground_truth = params.is_ground_truth  # the ground truth will be handled slightly different
-
-        # note: if you are interested in registration, and want to test it, have a look at
-        # pymia.filtering.registration.MultiModalRegistration. Think about the type of registration, i.e.
-        # do you want to register to an atlas or inter-subject? Or just ask us, we can guide you ;-)
-
-        return image
+        interpolator = sitk.sitkNearestNeighbor if params.is_ground_truth else sitk.sitkLinear
+        return sitk.Resample(image, params.atlas, params.transformation, interpolator, 0.0,
+                             image.GetPixelID())
 
     def __str__(self):
         """Gets a printable string representation.
@@ -146,5 +187,4 @@ class ImageRegistration(pymia_fltr.Filter):
         Returns:
             str: String representation.
         """
-        return 'ImageRegistration:\n' \
-            .format(self=self)
+        return 'ImageRegistration:\n'

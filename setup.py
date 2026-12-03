@@ -15,6 +15,11 @@ REQUIRED_PACKAGES = [
     "pymia == 0.3.1",
     "scikit-learn >= 0.23.2",
     "pathos >= 0.2.6",
+    "pandas >= 2.0",
+    "torchio >= 0.20",
+    "shap >= 0.44",
+    "boruta >= 0.4.3",
+    "pyradiomics >= 3.1.0",
 ]
 
 TEST_PACKAGES = []
