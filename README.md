@@ -52,8 +52,9 @@ pip install -r requirements.txt   # installs PyRadiomics from GitHub (the PyPI r
 ### Run
 
 ```bash
-# develop on a validation folder (keep the official test set for one final run)
-python pipeline.py --data_test_dir ../data/validation
+# develop on validation subjects held out from data/train (same 5 as Mario's experiments);
+# they are excluded from training and evaluated instead of data/test
+python pipeline.py --validation_subjects 100307 100408 105014 113619 114419
 # full defaults
 python pipeline.py
 ```

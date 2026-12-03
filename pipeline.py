@@ -16,8 +16,9 @@ Brain tissue segmentation with random forests, plus label-specific feature selec
 Comparing B and C isolates the effect of feature selection (same architecture, only the inputs differ).
 Comparing A and B shows the effect of the architecture (multiclass vs one-vs-rest).
 
-IMPORTANT: everything in step 3 uses the training directory only. For model development, point --data_test_dir to a
-validation folder and keep the official test set for one final run.
+IMPORTANT: everything in step 3 uses the training subjects only. For model development, hold out validation subjects
+with --validation_subjects (they are removed from training and evaluated instead of the test folder) and keep the
+official test set for one final run.
 """
 import argparse
 import datetime
@@ -73,7 +74,7 @@ def results_table(results) -> pd.DataFrame:
 
 def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_dir: str, radiomics: bool = True,
          glcm: bool = False, cache_dir: str = None, boruta_seeds=(42, 7, 21, 84, 123), n_per_class: int = 500,
-         skip_selection: bool = False):
+         skip_selection: bool = False, validation_subjects=None):
     """Brain tissue segmentation using random forests, with SHAP/Boruta label-specific feature selection."""
     np.random.seed(42)  # reproducible training voxel sampling
 
@@ -99,9 +100,23 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
                           'radiomics_settings': dict(fltr_feat.DEFAULT_RADIOMICS_SETTINGS),
                           'feature_cache_dir': cache_dir}
 
+    # split: with --validation_subjects, those subjects are taken out of the training folder and used for evaluation
+    train_data = crawl(data_train_dir)
+    if validation_subjects:
+        missing = [s for s in validation_subjects if s not in train_data]
+        if missing:
+            raise ValueError('Validation subjects not found in {}: {}'.format(data_train_dir, missing))
+        eval_data = {s: train_data.pop(s) for s in validation_subjects}
+        eval_source = 'validation subjects from {}'.format(data_train_dir)
+    else:
+        eval_data = crawl(data_test_dir)
+        eval_source = data_test_dir
+    print('Training on {} subjects, evaluating on {} subjects ({})'.format(len(train_data), len(eval_data),
+                                                                           eval_source))
+
     # ------------------------------------------------------------------------------------------------- training
     print('-' * 5, 'Training...')
-    images = putil.pre_process_batch(crawl(data_train_dir), pre_process_params, multi_process=False)
+    images = putil.pre_process_batch(train_data, pre_process_params, multi_process=False)
     feature_names = images[0].feature_names
     data_train = np.concatenate([img.feature_matrix[0] for img in images])
     labels_train = np.concatenate([img.feature_matrix[1] for img in images]).squeeze()
@@ -134,7 +149,8 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
                           'Boruta confirmation rate across seeds')
         fsel.save_feature_sets(feature_sets, feature_names, os.path.join(analysis_dir, 'selected_features.json'))
         for name, selected in feature_sets.items():
-            print(' {:<12} keeps {:>3} / {} features'.format(name, len(selected), len(feature_names)))
+            note = '' if selected else '  (none confirmed: this structure falls back to all features)'
+            print(' {:<12} keeps {:>3} / {} features{}'.format(name, len(selected), len(feature_names), note))
         noise_rate = boruta_rates[fsel.NOISE_FEATURE].mean()
         print(' Noise control confirmed in {:.0%} of runs (should be ~0%)'.format(noise_rate))
 
@@ -149,7 +165,7 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
     evaluators = {name: putil.init_evaluator() for name in models}
     test_params = dict(pre_process_params, training=False)
 
-    for id_, paths in crawl(data_test_dir).items():
+    for id_, paths in eval_data.items():
         img = putil.pre_process(id_, dict(paths), **test_params)  # one subject at a time to save memory
         brain_mask = img.images[structure.BrainImageTypes.BrainMask]
         ground_truth = putil.mask_with_brain(img.images[structure.BrainImageTypes.GroundTruth], brain_mask)
@@ -188,7 +204,8 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
     with open(os.path.join(result_dir, 'settings.json'), 'w') as f:
         json.dump({'feature_names': feature_names, 'radiomics_features': radiomics_features if radiomics else None,
                    'boruta_seeds': list(boruta_seeds), 'n_per_class': n_per_class,
-                   'forest_params': fsel.FOREST_PARAMS, 'train_dir': data_train_dir, 'test_dir': data_test_dir},
+                   'forest_params': fsel.FOREST_PARAMS, 'train_dir': data_train_dir,
+                   'train_subjects': sorted(train_data), 'eval_subjects': sorted(eval_data), 'eval_source': eval_source},
                   f, indent=2)
 
     print('\nMean per strategy (Dice: higher is better, HD95 in mm: lower is better)')
@@ -228,9 +245,12 @@ if __name__ == "__main__":
                         help='Voxels per class for SHAP and per side for Boruta.')
     parser.add_argument('--skip_selection', action='store_true',
                         help='Skip Boruta and the selected-features model.')
+    parser.add_argument('--validation_subjects', type=str, nargs='+', default=None,
+                        help='Subject IDs from the training folder to hold out and evaluate on instead of the test '
+                             'folder, e.g. --validation_subjects 100307 100408 105014 113619 114419')
 
     args = parser.parse_args()
     main(args.result_dir, args.data_atlas_dir, args.data_train_dir, args.data_test_dir,
          radiomics=not args.no_radiomics, glcm=args.glcm, cache_dir=args.cache_dir or None,
          boruta_seeds=tuple(args.boruta_seeds), n_per_class=args.n_per_class,
-         skip_selection=args.skip_selection)
+         skip_selection=args.skip_selection, validation_subjects=args.validation_subjects)
