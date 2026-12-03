@@ -46,9 +46,7 @@ What changed compared to `main`:
 ### Install
 
 ```bash
-pip install -r requirements.txt
-# if pyradiomics fails to build:
-pip install git+https://github.com/AIM-Harvard/pyradiomics.git
+pip install -r requirements.txt   # installs PyRadiomics from GitHub (the PyPI release does not build on recent Python)
 ```
 
 ### Run

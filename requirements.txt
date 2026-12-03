@@ -4,11 +4,11 @@ matplotlib~=3.9.2
 numpy~=2.1.1
 Pillow~=10.0.1
 scikit-learn~=1.5.2
-SimpleITK~=2.1.1.2pandas>=2.0
+SimpleITK~=2.1.1.2
+pandas>=2.0
 torch>=2.0
 torchio>=0.20
 shap>=0.44
 boruta>=0.4.3
-# PyRadiomics: if "pip install pyradiomics" fails to build (common on Python >= 3.12), install it from GitHub:
-#   pip install git+https://github.com/AIM-Harvard/pyradiomics.git
-pyradiomics>=3.1.0
+# PyRadiomics from GitHub: the PyPI release (3.1.0) fails to build on recent Python versions
+pyradiomics @ git+https://github.com/AIM-Harvard/pyradiomics.git
