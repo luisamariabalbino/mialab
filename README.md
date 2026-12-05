@@ -44,6 +44,7 @@ What changed compared to `main`:
 | Models | `multiclass_all` (baseline), `ovr_all` (one forest per class, all features), `ovr_selected` (one forest per class, each structure uses its Boruta-selected features) |
 | Evaluation | Dice and HD95; prediction **and** ground truth are skull-stripped with the brain mask before the metrics |
 | Robustness | `--cv_folds K` cross-validation (feature selection redone inside every fold), `--repeats R` different seeds, paired Wilcoxon tests |
+| Artifacts (TorchIO) | `--artifacts noise biasfield blur motion ghosting`: evaluation images are also corrupted with TorchIO artifacts; feature stability and model robustness are reported |
 
 ### Install
 
@@ -62,7 +63,14 @@ python pipeline.py --validation_subjects 100307 100408 105014 113619 114419
 
 # final run only: train on all training subjects, evaluate on data/test
 python pipeline.py
+
+# robustness to image artifacts (TorchIO): which features are stable, which model degrades least
+python pipeline.py --cv_folds 4 --artifacts noise biasfield blur motion ghosting
 ```
+
+The artifact analysis runs in the first repeat only and recomputes all features of every evaluation subject once
+per artifact (radiomics included, not cached), so it adds roughly 1-2 minutes per subject and artifact.
+Avoid combining it with `--glcm`.
 
 Add `--data_atlas_dir <path> --data_train_dir <path>` if the data is not in `../data`.
 Other options: `--glcm`, `--texture_spacing 2`, `--no_filters`, `--no_radiomics`, `--cache_dir` (radiomics maps are
@@ -83,6 +91,17 @@ is much slower (time one subject first). Boruta takes several minutes per fold a
 - `feature_analysis/<fold>_repeat<r>/`: SHAP and Boruta tables and heatmaps, `selected_features.json`
 - `<subject>_<model>_SEG.mha`: segmentations (first repeat)
 - `settings.json`: features, splits, seeds and forest settings used
+
+With `--artifacts`:
+
+- `feature_stability.csv/png`: per feature and artifact, the correlation between its values on the clean and the
+  corrupted image (brain voxels, averaged over subjects); 1 = unchanged
+- `feature_quality.csv`: features ranked by stability, next to how often Boruta selected them per structure.
+  A good feature is selected *and* stable
+- `robustness_summary.csv`: mean Dice/HD95 of each model on clean (`none`) and corrupted images
+- `robustness_statistics.csv`: Wilcoxon tests (`ovr_selected` vs `ovr_all`, ...) separately for each artifact
+- Artifact strengths are fixed in `mialab/utilities/robustness.py` (noise 5 % of the 99th percentile, bias field
+  coefficient 0.5, blur 1.5 mm, motion 5 degrees / 5 mm, 4 ghosts at intensity 0.5), with a fixed seed per subject
 
 How to read the comparison: `ovr_all` vs `ovr_selected` is the effect of feature selection (same architecture,
 only the inputs differ); `multiclass_all` vs `ovr_all` is the effect of the architecture.

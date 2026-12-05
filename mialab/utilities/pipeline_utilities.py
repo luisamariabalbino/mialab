@@ -347,6 +347,15 @@ def pre_process(id_: str, paths: dict, **kwargs) -> structure.BrainImage:
     path_to_transform = paths.pop(structure.BrainImageTypes.RegistrationTransform, '')
     img = {img_key: sitk.ReadImage(path) for img_key, path in paths.items()}
     transform = sitk.ReadTransform(path_to_transform)
+
+    # optional TorchIO artifact on the raw T1w/T2w images (robustness analysis), before any pre-processing
+    artifact = kwargs.get('artifact', None)
+    if artifact:
+        import mialab.utilities.robustness as robust
+        for key, modality in ((structure.BrainImageTypes.T1w, 'T1w'), (structure.BrainImageTypes.T2w, 'T2w')):
+            img[key] = robust.apply_artifact(img[key], artifact, robust.artifact_seed(id_, artifact, modality))
+        print('    applied TorchIO artifact:', artifact)
+
     img = structure.BrainImage(id_, path, img, transform)
 
     # construct pipeline for brain mask registration

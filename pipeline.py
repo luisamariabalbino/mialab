@@ -23,6 +23,10 @@ Evaluation modes (choose one):
 
 --repeats R repeats everything with different random seeds (voxel sampling, forests, Boruta).
 Paired Wilcoxon signed-rank tests over subjects are written to statistics.csv.
+
+--artifacts noise biasfield blur motion ghosting adds a TorchIO robustness analysis (first repeat only): every
+evaluation subject is also corrupted with each artifact; feature stability (clean vs artifact correlation) and the
+Dice/HD95 of the three models on the corrupted images are reported (robustness_*.csv, feature_quality.csv).
 """
 import argparse
 import datetime
@@ -41,6 +45,7 @@ try:
     import mialab.utilities.feature_selection as fsel
     import mialab.utilities.file_access_utilities as futil
     import mialab.utilities.pipeline_utilities as putil
+    import mialab.utilities.robustness as robust
 except ImportError:
     # Append the MIALab root directory to Python path
     sys.path.insert(0, os.path.join(os.path.dirname(sys.argv[0]), '..'))
@@ -49,6 +54,7 @@ except ImportError:
     import mialab.utilities.feature_selection as fsel
     import mialab.utilities.file_access_utilities as futil
     import mialab.utilities.pipeline_utilities as putil
+    import mialab.utilities.robustness as robust
 
 LOADING_KEYS = [structure.BrainImageTypes.T1w,
                 structure.BrainImageTypes.T2w,
@@ -93,9 +99,12 @@ def make_splits(train_data: dict, test_dir: str, cv_folds: int, validation_subje
     return [('test', sorted(train_data), crawl(test_dir))]
 
 
-def subject_features(id_: str, paths: dict, params: dict):
+def subject_features(id_: str, paths: dict, params: dict, artifact: str = None):
     """Pre-processes one subject and returns its brain-voxel feature rows, labels and the BrainImage."""
-    img = putil.pre_process(id_, dict(paths), **dict(params, training=False))
+    params = dict(params, training=False)
+    if artifact:
+        params.update(artifact=artifact, feature_cache_dir=None)  # never mix artifact features into the cache
+    img = putil.pre_process(id_, dict(paths), **params)
     data, labels = img.feature_matrix
     return data, labels.ravel(), img
 
@@ -128,7 +137,8 @@ def paired_statistics(results: pd.DataFrame) -> pd.DataFrame:
 def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_dir: str, radiomics: bool = True,
          glcm: bool = False, texture_spacing: float = 2.0, filters: bool = True, cache_dir: str = None,
          boruta_seeds=(42, 7, 21, 84, 123), n_per_class: int = 500, skip_selection: bool = False,
-         validation_subjects=None, cv_folds: int = 0, repeats: int = 1, save_segmentations: bool = True):
+         validation_subjects=None, cv_folds: int = 0, repeats: int = 1, save_segmentations: bool = True,
+         artifacts=None):
     """Brain tissue segmentation using random forests, with SHAP/Boruta label-specific feature selection."""
     t = datetime.datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
     result_dir = fsel.ensure_dir(os.path.join(result_dir, t))
@@ -176,6 +186,8 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
 
     records = []
     selections = []
+    stability_records = []
+    artifacts = list(artifacts or [])
     for r in range(repeats):
         seed = 42 + r
         repeat_boruta_seeds = tuple(s + 1000 * r for s in boruta_seeds)
@@ -219,29 +231,46 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
                     data_train, labels_train)
             del data_train, labels_train
 
-            evaluators = {name: putil.init_evaluator() for name in models}
+            run_artifacts = ['none'] + (artifacts if r == 0 else [])  # robustness analysis in the first repeat
+            evaluators = {(name, a): putil.init_evaluator() for name in models for a in run_artifacts}
             for id_, paths in eval_data.items():
                 data, _, img = subject_features(id_, paths, pre_process_params)
                 brain_mask = img.images[structure.BrainImageTypes.BrainMask]
                 ground_truth = putil.mask_with_brain(img.images[structure.BrainImageTypes.GroundTruth], brain_mask)
-                for name, model in models.items():
-                    predictions = model.predict(data).astype(np.uint8)
-                    prediction = putil.rows_to_image(predictions, img.feature_voxels, img.image_properties)
-                    prediction = putil.mask_with_brain(prediction, brain_mask)
-                    evaluators[name].evaluate(prediction, ground_truth, id_)
-                    if save_segmentations and r == 0:
-                        sitk.WriteImage(prediction, os.path.join(result_dir, '{}_{}_SEG.mha'.format(id_, name)),
-                                        True)
+                for artifact in run_artifacts:
+                    if artifact == 'none':
+                        data_eval = data
+                    else:
+                        data_eval, _, img_a = subject_features(id_, paths, pre_process_params, artifact)
+                        if not np.array_equal(img_a.feature_voxels, img.feature_voxels):
+                            raise RuntimeError('Brain mask changed with artifact ' + artifact)
+                        corr = robust.feature_correlations(data, data_eval, feature_names)
+                        for feature, value in corr.items():
+                            stability_records.append({'SUBJECT': id_, 'ARTIFACT': artifact, 'FEATURE': feature,
+                                                      'CORRELATION': value})
+                        del img_a
+                    for name, model in models.items():
+                        predictions = model.predict(data_eval).astype(np.uint8)
+                        prediction = putil.rows_to_image(predictions, img.feature_voxels, img.image_properties)
+                        prediction = putil.mask_with_brain(prediction, brain_mask)
+                        evaluators[(name, artifact)].evaluate(prediction, ground_truth, id_)
+                        if save_segmentations and r == 0 and artifact == 'none':
+                            sitk.WriteImage(prediction,
+                                            os.path.join(result_dir, '{}_{}_SEG.mha'.format(id_, name)), True)
+                    if artifact != 'none':
+                        del data_eval
                 del data, img
 
-            for name, evaluator in evaluators.items():
+            for (name, artifact), evaluator in evaluators.items():
                 for res in evaluator.results:
-                    records.append({'REPEAT': r, 'SPLIT': split_name, 'STRATEGY': name, 'SUBJECT': res.id_,
-                                    'LABEL': res.label, 'METRIC': res.metric, 'VALUE': res.value})
+                    records.append({'REPEAT': r, 'SPLIT': split_name, 'STRATEGY': name, 'ARTIFACT': artifact,
+                                    'SUBJECT': res.id_, 'LABEL': res.label, 'METRIC': res.metric,
+                                    'VALUE': res.value})
 
     # --------------------------------------------------------------------------------------------- results
-    results = pd.DataFrame(records)
-    results.to_csv(os.path.join(result_dir, 'results_all.csv'), index=False)
+    all_results = pd.DataFrame(records)
+    all_results.to_csv(os.path.join(result_dir, 'results_all.csv'), index=False)
+    results = all_results[all_results['ARTIFACT'] == 'none'].drop(columns='ARTIFACT')  # clean images
 
     comparison = results.groupby(['METRIC', 'LABEL', 'STRATEGY'])['VALUE'].agg(['mean', 'std']).unstack('STRATEGY')
     comparison = comparison.reindex(columns=[(s, st) for s in ('mean', 'std') for st in STRATEGIES
@@ -251,18 +280,43 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
     statistics = paired_statistics(results)
     statistics.to_csv(os.path.join(result_dir, 'statistics.csv'), index=False)
 
+    selection_frequency = None
     if selections:
         selection = pd.DataFrame(selections)
-        stability = selection.groupby('STRUCTURE')[feature_names].mean()
-        stability.to_csv(os.path.join(result_dir, 'selection_stability.csv'))
+        selection_frequency = selection.groupby('STRUCTURE')[feature_names].mean()
+        selection_frequency.to_csv(os.path.join(result_dir, 'selection_stability.csv'))
         if len(selection) > len(fsel.LABEL_NAMES):  # more than one split or repeat
-            fsel.save_heatmap(stability, os.path.join(result_dir, 'selection_stability.png'),
+            fsel.save_heatmap(selection_frequency, os.path.join(result_dir, 'selection_stability.png'),
                               'Fraction of splits/repeats in which a feature was selected')
+
+    robustness_summary = None
+    if artifacts:
+        robust_results = all_results[all_results['REPEAT'] == 0]
+        robust_results.to_csv(os.path.join(result_dir, 'robustness_results.csv'), index=False)
+        robustness_summary = robust_results.groupby(['METRIC', 'LABEL', 'ARTIFACT', 'STRATEGY'])['VALUE'] \
+            .mean().unstack('STRATEGY')
+        robustness_summary = robustness_summary[[s for s in STRATEGIES if s in robustness_summary.columns]]
+        robustness_summary.to_csv(os.path.join(result_dir, 'robustness_summary.csv'))
+
+        robust_stats = []
+        for artifact in ['none'] + artifacts:
+            table = paired_statistics(robust_results[robust_results['ARTIFACT'] == artifact])
+            table.insert(0, 'ARTIFACT', artifact)
+            robust_stats.append(table)
+        pd.concat(robust_stats).to_csv(os.path.join(result_dir, 'robustness_statistics.csv'), index=False)
+
+        stab = pd.DataFrame(stability_records).groupby(['FEATURE', 'ARTIFACT'])['CORRELATION'].mean() \
+            .unstack('ARTIFACT').reindex(index=feature_names, columns=artifacts)
+        stab.to_csv(os.path.join(result_dir, 'feature_stability.csv'))
+        fsel.save_heatmap(stab.T, os.path.join(result_dir, 'feature_stability.png'),
+                          'Feature stability: correlation clean vs artifact (1 = unchanged)')
+        quality = robust.feature_quality_table(stab, selection_frequency)
+        quality.to_csv(os.path.join(result_dir, 'feature_quality.csv'))
 
     with open(os.path.join(result_dir, 'settings.json'), 'w') as f:
         json.dump({'feature_names': feature_names, 'radiomics_features': radiomics_features if radiomics else None,
                    'texture_spacing_mm': texture_spacing if glcm else None, 'filters': filters,
-                   'boruta_seeds': list(boruta_seeds), 'n_per_class': n_per_class, 'repeats': repeats,
+                   'boruta_seeds': list(boruta_seeds), 'artifacts': artifacts, 'n_per_class': n_per_class, 'repeats': repeats,
                    'forest_params': fsel.FOREST_PARAMS, 'train_dir': data_train_dir,
                    'splits': [{'name': n, 'train': tr, 'eval': sorted(ev)} for n, tr, ev in splits]},
                   f, indent=2)
@@ -272,8 +326,16 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
     means = results.groupby(['METRIC', 'LABEL', 'STRATEGY'])['VALUE'].mean().unstack('STRATEGY')
     print(means[[s for s in STRATEGIES if s in means.columns]].round(3).to_string())
     if not statistics.empty:
-        print('\nPaired comparisons over subjects (Wilcoxon signed-rank; with 5 subjects p can never be < 0.05)')
+        n_subjects = results['SUBJECT'].nunique()
+        note = ' (with fewer than 6 subjects p can never be < 0.05)' if n_subjects < 6 else ''
+        print('\nPaired comparisons over {} subjects (Wilcoxon signed-rank){}'.format(n_subjects, note))
         print(statistics.round(4).to_string(index=False))
+    if robustness_summary is not None:
+        print('\nRobustness (first repeat): mean Dice on clean and artifact images')
+        print(robustness_summary.loc['DICE'].round(3).to_string())
+        print('\nMost and least stable features (mean correlation clean vs artifact)')
+        ranking = quality['MEAN_STABILITY']
+        print(pd.concat([ranking.head(8), ranking.tail(8)]).round(3).to_string())
     print('\nResults written to', result_dir)
 
 
@@ -319,6 +381,9 @@ if __name__ == "__main__":
     parser.add_argument('--skip_selection', action='store_true',
                         help='Skip Boruta and the selected-features model.')
     parser.add_argument('--no_segmentations', action='store_true', help='Do not save segmentation images.')
+    parser.add_argument('--artifacts', type=str, nargs='+', default=None, choices=robust.ARTIFACTS,
+                        help='TorchIO artifacts for the robustness analysis, e.g. --artifacts noise biasfield blur '
+                             'motion ghosting (run in the first repeat, on the evaluation subjects).')
 
     args = parser.parse_args()
     main(args.result_dir, args.data_atlas_dir, args.data_train_dir, args.data_test_dir,
@@ -326,4 +391,4 @@ if __name__ == "__main__":
          filters=not args.no_filters, cache_dir=args.cache_dir or None, boruta_seeds=tuple(args.boruta_seeds),
          n_per_class=args.n_per_class, skip_selection=args.skip_selection,
          validation_subjects=args.validation_subjects, cv_folds=args.cv_folds, repeats=args.repeats,
-         save_segmentations=not args.no_segmentations)
+         save_segmentations=not args.no_segmentations, artifacts=args.artifacts)
