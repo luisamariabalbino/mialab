@@ -67,7 +67,16 @@ python pipeline.py
 
 # robustness to image artifacts (TorchIO): which features are stable, which model degrades least
 python pipeline.py --cv_folds 4 --artifacts noise biasfield blur motion ghosting noise_post --save_slices 100307
+
+# post-processing: every model is also evaluated after keeping only its largest connected region(s)
+python pipeline.py --cv_folds 4 --glcm --postprocess --save_slices 100307
 ```
+
+`--postprocess` keeps the largest connected region of white and grey matter and the two largest (left and right) of
+hippocampus, amygdala and thalamus; all other predicted voxels of that structure become background
+(`LargestComponents` in `mialab/filtering/postprocessing.py`). The cleaned results appear as `<model>_pp` next to the
+raw ones, and `statistics.csv` compares them (`ovr_all_pp vs ovr_all`, ...). Decide on post-processing with
+cross-validation, before the final test-set run.
 
 The artifact analysis runs in the first repeat only and recomputes all features of every evaluation subject once
 per artifact (radiomics included, not cached), so it adds roughly 1-2 minutes per subject and artifact.

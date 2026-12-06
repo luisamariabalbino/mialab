@@ -44,6 +44,47 @@ class ImagePostProcessing(pymia_fltr.Filter):
             .format(self=self)
 
 
+#: Connected regions kept per label: one for white and grey matter, two (left and right) for the
+#: bilateral structures hippocampus, amygdala and thalamus.
+DEFAULT_COMPONENTS_PER_LABEL = {1: 1, 2: 1, 3: 2, 4: 2, 5: 2}
+
+
+class LargestComponents:
+    """Keeps only the largest connected region(s) of each label; all other voxels of that label become background.
+
+    Random forests classify every voxel independently, so a segmentation often contains small islands far away
+    from the structure. These islands barely change the Dice but strongly increase the HD95. Bilateral structures
+    keep their two largest regions (left and right); the second one is only kept when it has at least
+    ``min_fraction`` of the size of the largest, so a structure whose two sides touch does not keep a stray island.
+    """
+
+    def __init__(self, components_per_label: dict = None, min_fraction: float = 0.1, fully_connected: bool = True):
+        self.components_per_label = dict(components_per_label or DEFAULT_COMPONENTS_PER_LABEL)
+        self.min_fraction = min_fraction
+        self.fully_connected = fully_connected  # 26-neighbourhood
+
+    def execute(self, image: sitk.Image) -> sitk.Image:
+        import numpy as np
+
+        labels = sitk.GetArrayFromImage(image)
+        cleaned = labels.copy()
+        for label, n_keep in self.components_per_label.items():
+            if not (labels == label).any():
+                continue
+            components = sitk.RelabelComponent(  # 1 = largest region, 2 = second largest, ...
+                sitk.ConnectedComponent(image == label, self.fully_connected), sortByObjectSize=True)
+            components = sitk.GetArrayFromImage(components)
+            sizes = np.bincount(components.ravel())[1:]
+            keep = [i + 1 for i in range(min(n_keep, sizes.size)) if sizes[i] >= self.min_fraction * sizes[0]]
+            cleaned[(components > 0) & ~np.isin(components, keep)] = 0
+        result = sitk.GetImageFromArray(cleaned)
+        result.CopyInformation(image)
+        return result
+
+    def __str__(self):
+        return 'LargestComponents: {} (min fraction {})'.format(self.components_per_label, self.min_fraction)
+
+
 # class DenseCRFParams(pymia_fltr.FilterParams):
 #     """Dense CRF parameters."""
 #     def __init__(self, img_t1: sitk.Image, img_t2: sitk.Image, img_proba: sitk.Image):

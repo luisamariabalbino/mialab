@@ -29,6 +29,10 @@ only): every evaluation subject is also corrupted with each artifact at each --a
 --artifact_repetitions times with different random draws. Feature stability (clean vs artifact correlation), the
 Dice/HD95/precision/recall/volume of the three models on the corrupted images and the paired changes (corrupted
 minus clean) are reported. --save_slices SUBJECT saves slice images of one subject for every condition.
+
+--postprocess also evaluates every model after keeping only the largest connected region(s) per structure
+(two for the bilateral hippocampus, amygdala and thalamus). These results are named <model>_pp and compared
+with the raw predictions in statistics.csv (e.g. ovr_all_pp vs ovr_all).
 """
 import argparse
 import datetime
@@ -44,6 +48,7 @@ import SimpleITK as sitk
 try:
     import mialab.data.structure as structure
     import mialab.filtering.feature_extraction as fltr_feat
+    import mialab.filtering.postprocessing as fltr_post
     import mialab.utilities.feature_selection as fsel
     import mialab.utilities.file_access_utilities as futil
     import mialab.utilities.pipeline_utilities as putil
@@ -53,6 +58,7 @@ except ImportError:
     sys.path.insert(0, os.path.join(os.path.dirname(sys.argv[0]), '..'))
     import mialab.data.structure as structure
     import mialab.filtering.feature_extraction as fltr_feat
+    import mialab.filtering.postprocessing as fltr_post
     import mialab.utilities.feature_selection as fsel
     import mialab.utilities.file_access_utilities as futil
     import mialab.utilities.pipeline_utilities as putil
@@ -67,13 +73,18 @@ LOADING_KEYS = [structure.BrainImageTypes.T1w,
 #: Optional PyRadiomics texture features, enabled with --glcm (computed on a coarser grid, see --texture_spacing)
 GLCM_FEATURES = {'glcm': ['Contrast', 'Correlation', 'JointEntropy', 'Idm']}
 
-STRATEGIES = ['multiclass_all', 'ovr_all', 'ovr_selected']
+BASE_STRATEGIES = ['multiclass_all', 'ovr_all', 'ovr_selected']
+#: Post-processed versions (largest connected regions, see --postprocess) are named <strategy>_pp
+PP_SUFFIX = '_pp'
+STRATEGIES = BASE_STRATEGIES + [s + PP_SUFFIX for s in BASE_STRATEGIES]
 #: Metrics where higher is better / lower is better (volumes are descriptive and not tested)
 HIGHER_IS_BETTER = ('DICE', 'PRECISION', 'RECALL')
 TESTED_METRICS = ('DICE', 'HDRFDST95', 'PRECISION', 'RECALL')
 LABEL_IDS = {'WhiteMatter': 1, 'GreyMatter': 2, 'Hippocampus': 3, 'Amygdala': 4, 'Thalamus': 5}
 #: Pairs compared with the paired Wilcoxon test: (strategy, reference)
-COMPARISONS = [('ovr_selected', 'ovr_all'), ('multiclass_all', 'ovr_all')]
+COMPARISONS = [('ovr_selected', 'ovr_all'), ('multiclass_all', 'ovr_all')] + \
+              [(s + PP_SUFFIX, s) for s in BASE_STRATEGIES] + \
+              [('ovr_selected' + PP_SUFFIX, 'ovr_all' + PP_SUFFIX), ('multiclass_all' + PP_SUFFIX, 'ovr_all' + PP_SUFFIX)]
 
 
 def crawl(directory: str) -> dict:
@@ -149,7 +160,7 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
          boruta_seeds=(42, 7, 21, 84, 123), n_per_class: int = 500, skip_selection: bool = False,
          validation_subjects=None, cv_folds: int = 0, repeats: int = 1, save_segmentations: bool = True,
          artifacts=None, artifact_levels=('low', 'high'), artifact_repetitions: int = 1, save_slices=None,
-         slice_structure: str = 'Amygdala'):
+         slice_structure: str = 'Amygdala', postprocess: bool = False):
     """Brain tissue segmentation using random forests, with SHAP/Boruta label-specific feature selection."""
     t = datetime.datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
     result_dir = fsel.ensure_dir(os.path.join(result_dir, t))
@@ -199,6 +210,7 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
     selections = []
     stability_records = []
     artifacts = list(artifacts or [])
+    post_processor = fltr_post.LargestComponents() if postprocess else None
     for r in range(repeats):
         seed = 42 + r
         repeat_boruta_seeds = tuple(s + 1000 * r for s in boruta_seeds)
@@ -247,7 +259,8 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
             if r == 0:
                 conditions += [(a, lv, k) for a in artifacts for lv in artifact_levels
                                for k in range(artifact_repetitions)]
-            evaluators = {(name, c): putil.init_evaluator() for name in models for c in conditions}
+            evaluated = list(models) + ([name + PP_SUFFIX for name in models] if post_processor else [])
+            evaluators = {(name, c): putil.init_evaluator() for name in evaluated for c in conditions}
             for id_, paths in eval_data.items():
                 data, _, img = subject_features(id_, paths, pre_process_params)
                 brain_mask = img.images[structure.BrainImageTypes.BrainMask]
@@ -282,6 +295,14 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
                                             os.path.join(result_dir, '{}_{}_SEG.mha'.format(id_, name)), True)
                         if slices:
                             slice_predictions[name] = sitk.GetArrayFromImage(prediction)
+                        if post_processor is not None:
+                            cleaned = post_processor.execute(prediction)
+                            evaluators[(name + PP_SUFFIX, condition)].evaluate(cleaned, ground_truth, id_)
+                            if save_segmentations and r == 0 and artifact == 'none':
+                                sitk.WriteImage(cleaned, os.path.join(
+                                    result_dir, '{}_{}{}_SEG.mha'.format(id_, name, PP_SUFFIX)), True)
+                            if slices:
+                                slice_predictions[name + PP_SUFFIX] = sitk.GetArrayFromImage(cleaned)
                     if slices:
                         label = 'clean' if artifact == 'none' else '{}_{}_rep{}'.format(artifact, level, repetition)
                         robust.save_slice_figure(
@@ -371,6 +392,7 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
                    'artifacts': artifacts, 'artifact_levels': list(artifact_levels),
                    'artifact_repetitions': artifact_repetitions,
                    'artifact_strengths': {a: robust.LEVELS[a] for a in artifacts},
+                   'postprocess': str(post_processor) if post_processor else None,
                    'forest_params': fsel.FOREST_PARAMS, 'train_dir': data_train_dir,
                    'splits': [{'name': n, 'train': tr, 'eval': sorted(ev)} for n, tr, ev in splits]},
                   f, indent=2)
@@ -384,7 +406,9 @@ def main(result_dir: str, data_atlas_dir: str, data_train_dir: str, data_test_di
         n_subjects = results['SUBJECT'].nunique()
         note = ' (with fewer than 6 subjects p can never be < 0.05)' if n_subjects < 6 else ''
         print('\nPaired comparisons over {} subjects (Wilcoxon signed-rank){}'.format(n_subjects, note))
-        print(statistics.round(4).to_string(index=False))
+        shown = statistics[statistics['METRIC'].isin(['DICE', 'HDRFDST95'])]
+        print(shown.round(4).to_string(index=False))
+        print('(precision and recall comparisons: see statistics.csv)')
     if robustness_summary is not None:
         print('\nRobustness (first repeat): mean Dice on clean (none) and corrupted images')
         print(robustness_summary.loc['DICE'].round(3).to_string())
@@ -445,6 +469,10 @@ if __name__ == "__main__":
                         help='Random draws per artifact and strength (averaged within each subject).')
     parser.add_argument('--save_slices', type=str, nargs='+', default=None,
                         help='Subject IDs (evaluation subjects) to save slice images for, for every condition.')
+    parser.add_argument('--postprocess', action='store_true',
+                        help='Also evaluate every model after post-processing (keep the largest connected region of '
+                             'white/grey matter and the two largest of hippocampus, amygdala and thalamus); the '
+                             'post-processed results are named <model>_pp and compared with the raw ones.')
     parser.add_argument('--slice_structure', type=str, default='Amygdala', choices=list(LABEL_IDS),
                         help='Structure shown in the slice images (slice with the most ground-truth voxels).')
 
@@ -456,4 +484,4 @@ if __name__ == "__main__":
          validation_subjects=args.validation_subjects, cv_folds=args.cv_folds, repeats=args.repeats,
          save_segmentations=not args.no_segmentations, artifacts=args.artifacts,
          artifact_levels=tuple(args.artifact_levels), artifact_repetitions=args.artifact_repetitions,
-         save_slices=args.save_slices, slice_structure=args.slice_structure)
+         save_slices=args.save_slices, slice_structure=args.slice_structure, postprocess=args.postprocess)
