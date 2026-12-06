@@ -350,11 +350,16 @@ def pre_process(id_: str, paths: dict, **kwargs) -> structure.BrainImage:
 
     # optional TorchIO artifact on the raw T1w/T2w images (robustness analysis), before any pre-processing
     artifact = kwargs.get('artifact', None)
+    artifact_level = kwargs.get('artifact_level', 'high')
+    artifact_repetition = kwargs.get('artifact_repetition', 0)
     if artifact:
         import mialab.utilities.robustness as robust
+    if artifact and artifact not in robust.POST_NORMALIZATION_ARTIFACTS:
         for key, modality in ((structure.BrainImageTypes.T1w, 'T1w'), (structure.BrainImageTypes.T2w, 'T2w')):
-            img[key] = robust.apply_artifact(img[key], artifact, robust.artifact_seed(id_, artifact, modality))
-        print('    applied TorchIO artifact:', artifact)
+            seed = robust.artifact_seed(id_, artifact, modality, artifact_level, artifact_repetition)
+            img[key] = robust.apply_artifact(img[key], artifact, seed, artifact_level)
+        print('    applied TorchIO artifact: {} ({}, repetition {})'.format(artifact, artifact_level,
+                                                                          artifact_repetition))
 
     img = structure.BrainImage(id_, path, img, transform)
 
@@ -407,6 +412,15 @@ def pre_process(id_: str, paths: dict, **kwargs) -> structure.BrainImage:
 
     # execute pipeline on the T2w image
     img.images[structure.BrainImageTypes.T2w] = pipeline_t2.execute(img.images[structure.BrainImageTypes.T2w])
+
+    # optional post-normalization artifact (noise in z-score units inside the brain mask)
+    if artifact and artifact in robust.POST_NORMALIZATION_ARTIFACTS:
+        brain_mask = img.images[structure.BrainImageTypes.BrainMask]
+        for key, modality in ((structure.BrainImageTypes.T1w, 'T1w'), (structure.BrainImageTypes.T2w, 'T2w')):
+            seed = robust.artifact_seed(id_, artifact, modality, artifact_level, artifact_repetition)
+            img.images[key] = robust.apply_artifact(img.images[key], artifact, seed, artifact_level, brain_mask)
+        print('    applied TorchIO artifact after normalization: {} ({}, repetition {})'.format(
+            artifact, artifact_level, artifact_repetition))
 
     # construct pipeline for ground truth image pre-processing
     pipeline_gt = fltr.FilterPipeline()
@@ -467,8 +481,11 @@ def init_evaluator() -> eval_.Evaluator:
         eval.Evaluator: An evaluator.
     """
 
-    # initialize metrics: Dice and the 95th percentile Hausdorff distance (mm)
-    metrics = [metric.DiceCoefficient(), metric.HausdorffDistance(percentile=95, metric='HDRFDST95')]
+    # initialize metrics: Dice, the 95th percentile Hausdorff distance (mm), precision, recall and volumes
+    metrics = [metric.DiceCoefficient(), metric.HausdorffDistance(percentile=95, metric='HDRFDST95'),
+               # precision/recall: does a model add false voxels or miss voxels; volumes in mm3
+               metric.Precision(metric='PRECISION'), metric.Sensitivity(metric='RECALL'),
+               metric.PredictionVolume(metric='VOL_PRED_MM3'), metric.ReferenceVolume(metric='VOL_GT_MM3')]
 
     # define the labels to evaluate
     labels = {1: 'WhiteMatter',

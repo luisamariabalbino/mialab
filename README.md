@@ -44,7 +44,8 @@ What changed compared to `main`:
 | Models | `multiclass_all` (baseline), `ovr_all` (one forest per class, all features), `ovr_selected` (one forest per class, each structure uses its Boruta-selected features) |
 | Evaluation | Dice and HD95; prediction **and** ground truth are skull-stripped with the brain mask before the metrics |
 | Robustness | `--cv_folds K` cross-validation (feature selection redone inside every fold), `--repeats R` different seeds, paired Wilcoxon tests |
-| Artifacts (TorchIO) | `--artifacts noise biasfield blur motion ghosting`: evaluation images are also corrupted with TorchIO artifacts; feature stability and model robustness are reported |
+| Artifacts (TorchIO) | `--artifacts noise biasfield blur motion ghosting noise_post`: evaluation images are also corrupted with TorchIO artifacts at two strengths (`--artifact_levels low high`), optionally several random draws (`--artifact_repetitions`); feature stability and model robustness are reported |
+| Metrics | Dice, HD95, precision, recall (over- vs under-segmentation) and predicted/true volume in mm3 |
 
 ### Install
 
@@ -65,7 +66,7 @@ python pipeline.py --validation_subjects 100307 100408 105014 113619 114419
 python pipeline.py
 
 # robustness to image artifacts (TorchIO): which features are stable, which model degrades least
-python pipeline.py --cv_folds 4 --artifacts noise biasfield blur motion ghosting
+python pipeline.py --cv_folds 4 --artifacts noise biasfield blur motion ghosting noise_post --save_slices 100307
 ```
 
 The artifact analysis runs in the first repeat only and recomputes all features of every evaluation subject once
@@ -100,8 +101,22 @@ With `--artifacts`:
   A good feature is selected *and* stable
 - `robustness_summary.csv`: mean Dice/HD95 of each model on clean (`none`) and corrupted images
 - `robustness_statistics.csv`: Wilcoxon tests (`ovr_selected` vs `ovr_all`, ...) separately for each artifact
-- Artifact strengths are fixed in `mialab/utilities/robustness.py` (noise 5 % of the 99th percentile, bias field
-  coefficient 0.5, blur 1.5 mm, motion 5 degrees / 5 mm, 4 ghosts at intensity 0.5), with a fixed seed per subject
+- `robustness_paired_changes.csv`: per subject, model, structure and metric, the change corrupted minus clean
+- `slices/<subject>/`: with `--save_slices`, one image per condition with the ground-truth (green) and predicted
+  (magenta) outline of `--slice_structure` (default Amygdala) for every model
+- Artifact strengths are in `LEVELS` in `mialab/utilities/robustness.py`:
+
+  | Artifact | low | high | Applied |
+  |---|---|---|---|
+  | `noise` | std 2.5 % of the 99th percentile | 5 % | raw images |
+  | `biasfield` | coefficient 0.25 | 0.5 | raw images |
+  | `blur` | 0.75 mm | 1.5 mm | raw images |
+  | `motion` | 2.5 degrees / 2.5 mm | 5 degrees / 5 mm | raw images |
+  | `ghosting` | 4 ghosts, intensity 0.25 | 4 ghosts, intensity 0.5 | raw images |
+  | `noise_post` | std 0.1 (z-score units) | 0.2 | inside the brain, after normalization (as in `marco-robustness`) |
+
+  `high` reproduces the single strength (and the same random draws) of the first artifact run. Each condition gets
+  a fixed seed per subject, artifact, strength and repetition, so all three models see the same corrupted images.
 
 How to read the comparison: `ovr_all` vs `ovr_selected` is the effect of feature selection (same architecture,
 only the inputs differ); `multiclass_all` vs `ovr_all` is the effect of the architecture.
