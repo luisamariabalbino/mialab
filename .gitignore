@@ -236,3 +236,6 @@ xcuserdata/
 ### Project specific stuff
 *.nii.gz
 *.mha
+mia-result/
+feature-cache/
+*.bundle
