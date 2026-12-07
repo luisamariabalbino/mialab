@@ -1,0 +1,227 @@
+{
+  "feature_names": [
+    "Atlas_X",
+    "Atlas_Y",
+    "Atlas_Z",
+    "T1w_Intensity",
+    "T2w_Intensity",
+    "T1w_Gradient",
+    "T2w_Gradient",
+    "T1w_Gaussian_1mm",
+    "T1w_Gaussian_2mm",
+    "T1w_Gaussian_4mm",
+    "T1w_LoG_1mm",
+    "T1w_LoG_2mm",
+    "T1w_LoG_4mm",
+    "T2w_Gaussian_1mm",
+    "T2w_Gaussian_2mm",
+    "T2w_Gaussian_4mm",
+    "T2w_LoG_1mm",
+    "T2w_LoG_2mm",
+    "T2w_LoG_4mm",
+    "T1w_firstorder_Mean",
+    "T1w_firstorder_Variance",
+    "T1w_firstorder_Entropy",
+    "T1w_firstorder_Skewness",
+    "T1w_firstorder_Kurtosis",
+    "T1w_firstorder_Minimum",
+    "T1w_firstorder_Maximum",
+    "T2w_firstorder_Mean",
+    "T2w_firstorder_Variance",
+    "T2w_firstorder_Entropy",
+    "T2w_firstorder_Skewness",
+    "T2w_firstorder_Kurtosis",
+    "T2w_firstorder_Minimum",
+    "T2w_firstorder_Maximum"
+  ],
+  "radiomics_features": {
+    "firstorder": [
+      "Mean",
+      "Variance",
+      "Entropy",
+      "Skewness",
+      "Kurtosis",
+      "Minimum",
+      "Maximum"
+    ]
+  },
+  "texture_spacing_mm": null,
+  "filters": true,
+  "boruta_seeds": [
+    42,
+    7,
+    21,
+    84,
+    123
+  ],
+  "n_per_class": 500,
+  "repeats": 1,
+  "artifacts": [
+    "noise",
+    "biasfield",
+    "blur",
+    "motion",
+    "ghosting",
+    "noise_post"
+  ],
+  "artifact_levels": [
+    "low",
+    "high"
+  ],
+  "artifact_repetitions": 1,
+  "artifact_strengths": {
+    "noise": {
+      "low": 0.025,
+      "high": 0.05
+    },
+    "biasfield": {
+      "low": 0.25,
+      "high": 0.5
+    },
+    "blur": {
+      "low": 0.75,
+      "high": 1.5
+    },
+    "motion": {
+      "low": [
+        2.5,
+        2.5
+      ],
+      "high": [
+        5.0,
+        5.0
+      ]
+    },
+    "ghosting": {
+      "low": [
+        4,
+        0.25
+      ],
+      "high": [
+        4,
+        0.5
+      ]
+    },
+    "noise_post": {
+      "low": 0.1,
+      "high": 0.2
+    }
+  },
+  "forest_params": {
+    "n_estimators": 42,
+    "max_depth": 10,
+    "n_jobs": -1,
+    "random_state": 42
+  },
+  "train_dir": "/Users/luisamaria/Documents/Master 2nd year/MIALab_2020_Dataset/train",
+  "splits": [
+    {
+      "name": "fold0",
+      "train": [
+        "100307",
+        "100408",
+        "101107",
+        "101309",
+        "101915",
+        "103111",
+        "103414",
+        "105014",
+        "106016",
+        "108828",
+        "111312",
+        "113922",
+        "114419",
+        "115320",
+        "116524"
+      ],
+      "eval": [
+        "103818",
+        "105115",
+        "110411",
+        "111716",
+        "113619"
+      ]
+    },
+    {
+      "name": "fold1",
+      "train": [
+        "100408",
+        "101107",
+        "101915",
+        "103111",
+        "103818",
+        "105014",
+        "105115",
+        "108828",
+        "110411",
+        "111312",
+        "111716",
+        "113619",
+        "113922",
+        "114419",
+        "115320"
+      ],
+      "eval": [
+        "100307",
+        "101309",
+        "103414",
+        "106016",
+        "116524"
+      ]
+    },
+    {
+      "name": "fold2",
+      "train": [
+        "100307",
+        "100408",
+        "101309",
+        "101915",
+        "103414",
+        "103818",
+        "105014",
+        "105115",
+        "106016",
+        "110411",
+        "111312",
+        "111716",
+        "113619",
+        "114419",
+        "116524"
+      ],
+      "eval": [
+        "101107",
+        "103111",
+        "108828",
+        "113922",
+        "115320"
+      ]
+    },
+    {
+      "name": "fold3",
+      "train": [
+        "100307",
+        "101107",
+        "101309",
+        "103111",
+        "103414",
+        "103818",
+        "105115",
+        "106016",
+        "108828",
+        "110411",
+        "111716",
+        "113619",
+        "113922",
+        "115320",
+        "116524"
+      ],
+      "eval": [
+        "100408",
+        "101915",
+        "105014",
+        "111312",
+        "114419"
+      ]
+    }
+  ]
+}
